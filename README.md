@@ -100,74 +100,33 @@ Design antigo
   ```
 
 ### Chat
-- **Endpoint:** `POST /chat`
-- **Request:**
-  ```json
-  {
-    "content": "O que é o Paçoca?",
-    "user": {
-        "name": "Jooao",
-        "user_name": "joao",
-        "birth_date": "13/08/2005",
-        "verified_profile": "11/05/2026",
-        "site": "https://pacoca.net",
-        "is_banned": false,
-        "biography": "Ola Mundo",
-        "email_verified_at": "13/08/2005",
-        "total_posts": 1982,
-        "total_followers": 1711,
-        "total_following": 10,
-        "total_comments": 1907,
-    }
-  }
-  ```
-- **Response:**
-  ```json
-  {
-    "context": "Paçoca é uma rede social...",
-  }
-  ```
+- **Endpoints:** `POST /chat` e `POST /v2/chat`
+- **Segurança:** o servidor cria a mensagem de sistema. O cliente não pode enviar mensagens com o papel `system`; o histórico aceita apenas `user` e `assistant`.
+- **Privacidade:** dados de perfil não são usados no prompt. Antes de uma mensagem chegar ao modelo, a API mascara e-mails, telefones, CPF, possíveis cartões, tokens, chaves, senhas e códigos Bearer.
 
-## Chat
-```py
-@app.post("/chat")
-async def chat_stream(request: Request, body: ChatRequest = Body(...)):
-    global last_chat_request
-    
-    try:
-        last_chat_request = datetime.utcnow()
-        
-        if await verify_origin(request=request) == False:
-            return JSONResponse(status_code=403, content={"detail": "Origem desconhecida."})
-    
-        
-        messages = [
-            {
-                "role": "system",
-                "content": DEFAULT_TEXT + f"\n Responda com educação e se for o caso com humor. A mensagem do {body.user.name} é: {body.content}"
-            },
-            {"role": "user", "content": body.content},
-        ]
-        
-        def stream_response():
-            try:
-                for chunk in ollama.chat(model="gemma", messages=messages, stream=True):
-                    content = chunk["message"]["content"]
-                    yield content
-            except Exception as e:
-                logger.error(f"Erro no stream_response: {str(e)}")
-                yield f"[ERRO]: {str(e)}"
-            yield ""  # Forçar fim do stream
-                
-        return StreamingResponse(stream_response(), media_type="text/event-stream")
-
-    except ValidationError as ve:
-        return JSONResponse(status_code=200, content={"detail": "Erro de validação nos dados enviados.", "errors": ve.errors()})
-    except Exception as e:
-        return JSONResponse(status_code=200, content={"detail": "Erro interno no servidor.", "error": str(e)})
-
-
+#### Mensagem única (`POST /chat`)
+```json
+{
+  "content": "Como altero minhas configurações de privacidade?"
+}
 ```
+
+O campo opcional `user` é aceito somente por compatibilidade com clientes antigos; seus atributos não são incluídos no contexto da IA.
+
+#### Histórico (`POST /v2/chat`)
+```json
+{
+  "messages": [
+    { "role": "user", "content": "O que é o Ranking Semanal?" },
+    { "role": "assistant", "content": "É o ranking de atividades da plataforma." },
+    { "role": "user", "content": "Onde vejo minha posição?" }
+  ]
+}
+```
+
+Limites aplicados: até 20 mensagens, 4.000 caracteres por mensagem e 24.000 caracteres no histórico. A última mensagem deve ser do usuário.
+
+> Não envie senhas, tokens, códigos de autenticação, documentos, dados bancários ou informações de pagamento. A API os mascara antes de chamar o modelo, mas o cliente deve evitar transmiti-los.
 
 ## Melhorias Futuras
 - Implementação de um sistema de feedback para aprimorar a precisão da IA.

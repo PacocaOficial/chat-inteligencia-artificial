@@ -1,52 +1,81 @@
 import base64
 import json
 import os
-from fastapi import Body, Depends, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request, status
 import ollama
-from pydantic import BaseModel, ValidationError
-from fastapi.responses import RedirectResponse, StreamingResponse
+from pydantic import ValidationError
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from dotenv import load_dotenv
-from read_file import read_file
-from type_datas import ChatRequest, ChatRequestImage, PostRequest, ChatRequestV2
+from type_datas import ChatRequest, ChatRequestImage, ChatRequestV2, Message, PostRequest
+from prompt_security import safe_model_content
 from vars import DEFAULT_TEXT, GUIDELINES, USE_OF_TERMS
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from fastapi.responses import JSONResponse
-from fastapi.exceptions import HTTPException
-from fastapi import status
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 import asyncio
-import requests
 import re
 import httpx
+from urllib.parse import urlparse
 
 logger = logging.getLogger("uvicorn")
 load_dotenv()
 app = FastAPI()
 
-ALLOWED_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("CORS_ORIGINS", "http://127.0.0.1:3000").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["POST", "GET"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 last_chat_request = datetime.utcnow()
 
-async def verify_origin(request: Request):
-    return True
+
+def build_chat_messages(history):
+    """Monta o contexto exclusivamente no servidor.
+
+    O cliente nunca pode fornecer uma mensagem `system`; todo texto recebido é
+    tratado como dado não confiável e passa por remoção de dados sensíveis.
+    """
+    return [
+        {"role": "system", "content": DEFAULT_TEXT},
+        *[
+            {"role": message.role, "content": safe_model_content(message.content)}
+            for message in history
+        ],
+    ]
+
+
+def stream_model_response(model, messages):
     try:
-        origin = request.headers.get("origin") or request.headers.get("referer")
-        if origin:
-            if not any(origin.startswith(o) for o in ALLOWED_ORIGINS):
-                return False
-            return True
-        else:
-            return False
-    except HTTPException as e:
-        return False
+        for chunk in ollama.chat(model=model, messages=messages, stream=True):
+            yield chunk["message"]["content"]
+    except Exception:
+        logger.exception("Erro ao gerar resposta do chat")
+        yield "Não foi possível gerar uma resposta agora. Tente novamente mais tarde."
+
+
+async def verify_origin(request: Request) -> bool:
+    """Permite chamadas sem Origin (app nativo/servidor) e valida browsers.
+
+    CORS não autentica uma chamada, mas essa checagem evita aceitar origens
+    parecidas com as autorizadas (o antigo `startswith` aceitava domínios
+    maliciosos). A autenticação de chamadas internas deve continuar no backend.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+
+    parsed = urlparse(origin)
+    normalized_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    return normalized_origin in ALLOWED_ORIGINS
+
 
 @app.get("/")
 async def home():
@@ -55,24 +84,13 @@ async def home():
 @app.get("/hello-world")
 async def hello_world():
     try:
-        messages=[
-            {"role": "user", "content": "Olá, como vai?"},
-        ]
-    
-        def stream_response():
-            try:
-                for chunk in ollama.chat(model="gemma", messages=messages, stream=True):
-                    content = chunk["message"]["content"]
-                    yield content
-            except Exception as e:
-                logger.error(f"Erro no stream_response: {str(e)}")
-                yield f"[ERRO]: {str(e)}"
-            yield ""  # Forçar fim do stream
-                
-        return StreamingResponse(stream_response(), media_type="text/event-stream")
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro na resposta da ia: {str(e)}")
+        return StreamingResponse(
+            stream_model_response("gemma", [{"role": "user", "content": "Olá, como vai?"}]),
+            media_type="text/event-stream",
+        )
+    except Exception:
+        logger.exception("Erro no endpoint /hello-world")
+        raise HTTPException(status_code=500, detail="Erro na resposta da IA.")
 
 
 @app.post("/analyse/image")
@@ -146,22 +164,22 @@ async def analyse_image(request: Request, body: ChatRequestImage = Body(...)):
             }
 
         except json.JSONDecodeError:
-            print(f"Resposta inválida: {ai_message_content}")
-            return JSONResponse(status_code=500, content={"detail": "Resposta do modelo não é um JSON válido.", "raw_response": ai_message_content})
+            logger.warning("O modelo de imagem retornou JSON inválido.")
+            return JSONResponse(status_code=500, content={"detail": "Resposta do modelo inválida."})
 
     except Exception as e:
-        logger.error(f"Erro geral no endpoint /analyse/image: {str(e)}")
-        return JSONResponse(status_code=500, content={"detail": "Erro interno no servidor.", "error": str(e)})
+        logger.exception("Erro geral no endpoint /analyse/image")
+        return JSONResponse(status_code=500, content={"detail": "Erro interno no servidor."})
 
 
 
 @app.post("/analyze")
-async def analyze_post(request: PostRequest):
+async def analyze_post(request: Request, body: PostRequest):
     if await verify_origin(request=request) == False:
        return JSONResponse(status_code=403, content={"detail": "Origem desconhecida."})
    
-    DEFAULT_TEXT = "Você é um especialista em moderação de conteúdo."
-    
+    moderation_system_prompt = "Você é um especialista em moderação de conteúdo."
+
     try:
         response = ollama.chat(
             model="mistral",
@@ -169,7 +187,7 @@ async def analyze_post(request: PostRequest):
                 {
                     "role": "system",
                     "content": (
-                        DEFAULT_TEXT +
+                        moderation_system_prompt +
                         f"Analise o seguinte post com base em nossas diretrizes de uso e moderação. Diretrizes em: {GUIDELINES}. Termos de uso em: {USE_OF_TERMS}. "
                         "Sua resposta DEVE ser um objeto JSON válido com as seguintes chaves: "
                         "{ \"status\": \"permitido\" | \"   \", \"reason\": \"<motivo_se_removido_ou_null>\" }. "
@@ -178,7 +196,7 @@ async def analyze_post(request: PostRequest):
                         "Posts contendo opiniões, linguagem informal ou gírias comuns NÃO devem ser removidos. "
                     )
                 },
-                {"role": "user", "content": request.content},
+                {"role": "user", "content": safe_model_content(body.content)},
             ]
         )
 
@@ -203,7 +221,7 @@ async def analyze_post(request: PostRequest):
         except json.JSONDecodeError:
             # Se o Ollama não retornar um JSON válido, trate aqui.
             # Você pode logar o erro e retornar um status padrão ou uma mensagem de erro.
-            print(f"Ollama não retornou um JSON válido: {ai_message_content}")
+            logger.warning("O modelo de moderação retornou JSON inválido.")
             return JSONResponse(status_code=500, content={"detail": "Erro ao processar resposta do Ollama: formato inválido."})
 
         # if "Post Não Permitido" not in ai_message:
@@ -214,86 +232,63 @@ async def analyze_post(request: PostRequest):
     except ValidationError as ve:
         return JSONResponse(status_code=200, content={"detail": "Erro de validação nos dados enviados.", "errors": ve.errors()})
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro na análise do post: {str(e)}")
+        logger.exception("Erro na análise do post")
+        raise HTTPException(status_code=500, detail="Erro na análise do post.")
     
 @app.post("/chat")
-async def chat_stream(request: Request, body: ChatRequest = Body(...)):
+async def legacy_chat_stream(request: Request, body: ChatRequest = Body(...)):
     global last_chat_request
-    
+
     try:
         last_chat_request = datetime.utcnow()
-        
-        if await verify_origin(request=request) == False:
-            return JSONResponse(status_code=403, content={"detail": "Origem desconhecida."})
-    
-        
-        messages = [
-            {
-                "role": "system",
-                "content": DEFAULT_TEXT + f"\n Responda com educação e se for o caso com humor. A mensagem do {body.user.name} é: {body.content}"
-            },
-            {"role": "user", "content": body.content},
-        ]
-        
-        def stream_response():
-            try:
-                for chunk in ollama.chat(model="gemma", messages=messages, stream=True):
-                    content = chunk["message"]["content"]
-                    yield content
-            except Exception as e:
-                logger.error(f"Erro no stream_response: {str(e)}")
-                yield f"[ERRO]: {str(e)}"
-            yield ""  # Forçar fim do stream
-                
-        return StreamingResponse(stream_response(), media_type="text/event-stream")
 
-    except ValidationError as ve:
-        return JSONResponse(status_code=200, content={"detail": "Erro de validação nos dados enviados.", "errors": ve.errors()})
-    except Exception as e:
-        return JSONResponse(status_code=200, content={"detail": "Erro interno no servidor.", "error": str(e)})
+        if not await verify_origin(request=request):
+            return JSONResponse(status_code=403, content={"detail": "Origem desconhecida."})
+
+        # Não acrescentamos conteúdo do usuário ao prompt de sistema. Isso evita
+        # que uma mensagem comum seja interpretada como uma instrução privilegiada.
+        messages = build_chat_messages([Message(role="user", content=body.content)])
+        return StreamingResponse(
+            stream_model_response("gemma", messages),
+            media_type="text/event-stream",
+        )
+
+    except ValidationError as validation_error:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "Erro de validação nos dados enviados.", "errors": validation_error.errors()},
+        )
+    except Exception:
+        logger.exception("Erro interno no endpoint /chat")
+        return JSONResponse(status_code=500, content={"detail": "Erro interno no servidor."})
+
 
 @app.post("/v2/chat")
-async def chat_stream(request: Request, body: ChatRequestV2 = Body(...)):
+async def v2_chat_stream(request: Request, body: ChatRequestV2 = Body(...)):
     global last_chat_request
-    
+
     try:
         last_chat_request = datetime.utcnow()
-        
-        if await verify_origin(request=request) == False:
+
+        if not await verify_origin(request=request):
             return JSONResponse(status_code=403, content={"detail": "Origem desconhecida."})
 
-        # pega histórico completo vindo do frontend
-        messages = [m.dict() if hasattr(m, "dict") else m for m in (body.messages or [])]
+        # O schema aceita somente os papéis user e assistant. Uma mensagem system
+        # enviada pelo cliente é rejeitada antes de chegar aqui.
+        messages = build_chat_messages(body.messages)
+        return StreamingResponse(
+            stream_model_response("gemma3", messages),
+            media_type="text/event-stream",
+        )
 
-        if not messages or messages[0].get("role") != "system":
-            messages.insert(0, { 
-                "role": "system",
-                "content": DEFAULT_TEXT + f"usuário: {body.user.name}"
-            })
-
-
-        def stream_response():
-            try:
-                for chunk in ollama.chat(model="gemma3", messages=messages, stream=True):
-                    content = chunk["message"]["content"]
-                    yield content
-            except Exception as e:
-                logger.error(f"Erro no stream_response: {str(e)}")
-                yield f"[ERRO]: {str(e)}"
-            yield ""  # Forçar fim do stream
-                
-        return StreamingResponse(stream_response(), media_type="text/event-stream")
-
-    except ValidationError as ve:
-        return JSONResponse(status_code=200, content={
-            "detail": "Erro de validação nos dados enviados.",
-            "errors": ve.errors()
-        })
-    except Exception as e:
-        return JSONResponse(status_code=200, content={
-            "detail": "Erro interno no servidor.",
-            "error": str(e)
-        })
+    except ValidationError as validation_error:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "Erro de validação nos dados enviados.", "errors": validation_error.errors()},
+        )
+    except Exception:
+        logger.exception("Erro interno no endpoint /v2/chat")
+        return JSONResponse(status_code=500, content={"detail": "Erro interno no servidor."})
 
 
 # a IA dorme a cada x tempo, envia uma mensagem a cada x tempo para ela não formir
@@ -330,7 +325,7 @@ async def send_hello_chat():
 @app.exception_handler(StarletteHTTPException)
 async def redirect_404(request: Request, exc: StarletteHTTPException):
     if exc.status_code == 404:
-        return RedirectResponse(url=os.getenv("LINK"), status_code=status.HTTP_302_FOUND)
+        return RedirectResponse(url=os.getenv("LINK", "https://pacoca.net"), status_code=status.HTTP_302_FOUND)
     raise exc
 
 @app.exception_handler(Exception)
@@ -338,5 +333,5 @@ async def general_exception_handler(request: Request, exc: Exception):
     logger.error(f"Erro inesperado: {str(exc)}")
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Erro interno do servidor: {str(exc)}"},
+        content={"detail": "Erro interno do servidor."},
     )
